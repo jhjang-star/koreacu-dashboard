@@ -4,9 +4,17 @@
 //  (선택) VIBE_TABLE : 읽을 테이블 이름. 없으면 'sales_koreacu_dashboard'.
 //  (선택) VIBE_DBS   : 추가로 찾아볼 데이터베이스 목록(콤마구분). 기본 'ai_admin_query'.
 
+const crypto = require('node:crypto');
 const { Pool, Client } = require('pg');
 
-const pool = new Pool({ ssl: { rejectUnauthorized: false }, max: 3, connectionTimeoutMillis: 10000 });
+// 개인 인증서(DB_CLIENT_CERT·DB_CLIENT_KEY)가 있으면 함께 보내고(6432), 없으면 예전처럼 붙는다(5432).
+// ssl 객체는 쓸 때마다 새로 만든다 (pg 가 key 를 숨김 속성으로 바꾼다)
+const pem = (v) => v?.trim().replace(/^["']|["']$/g, '').replace(/\\n/g, '\n') || undefined;
+const dbSsl = () => ({ cert: pem(process.env.DB_CLIENT_CERT), key: pem(process.env.DB_CLIENT_KEY) });
+// 인증서가 있으면 6432로 붙는다 (Vercel의 PGPORT 값은 그대로 둔다)
+const dbPort = () => (pem(process.env.DB_CLIENT_CERT) && pem(process.env.DB_CLIENT_KEY) ? 6432 : Number(process.env.PGPORT || 5432));
+
+const pool = new Pool({ ssl: dbSsl(), port: dbPort(), max: 3, connectionTimeoutMillis: 10000 });
 
 const PREFERRED = (process.env.VIBE_TABLE || 'sales_koreacu_dashboard').replace(/[^0-9a-zA-Z_]/g, '');
 const EXTRA_DBS = (process.env.VIBE_DBS || 'ai_admin_query').split(',').map(s => s.trim()).filter(Boolean);
@@ -40,8 +48,21 @@ function readCsv(client, s, t) {
   });
 }
 
+// 학생 이름·학번이 나가는 자료라 문(middleware.js)과 별개로 여기서도 쿠키를 확인한다
+function allowed(req) {
+  const pw = process.env.DASHBOARD_PASSWORD;
+  if (!pw) return false;
+  const token = crypto.createHmac('sha256', pw).update('koreacu-dashboard').digest('hex');
+  const got = ((req.headers.cookie || '').match(/(?:^|; )kc_auth=([^;]+)/) || [])[1] || '';
+  return got.length === token.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(token));
+}
+
 module.exports = async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!allowed(req)) {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.status(401).json({ error: 'LOGIN_REQUIRED' });
+  }
   if (!process.env.PGHOST) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     return res.status(503).json({ error: 'DB_NOT_CONFIGURED' });
@@ -63,9 +84,9 @@ module.exports = async (req, res) => {
     for (const db of EXTRA_DBS) {
       if (db === process.env.PGDATABASE) continue;
       const c = new Client({
-        host: process.env.PGHOST, port: process.env.PGPORT || 5432,
+        host: process.env.PGHOST, port: dbPort(),
         user: process.env.PGUSER, password: process.env.PGPASSWORD,
-        database: db, ssl: { rejectUnauthorized: false }, connectionTimeoutMillis: 10000,
+        database: db, ssl: dbSsl(), connectionTimeoutMillis: 10000,
       });
       try {
         await c.connect();
@@ -79,7 +100,6 @@ module.exports = async (req, res) => {
 
   if (csv !== null) {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Cache-Control', 's-maxage=120, stale-while-revalidate=600');
     return res.status(200).send(csv);
   }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');

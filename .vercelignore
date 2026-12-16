@@ -1,0 +1,9 @@
+# 배포에 올리지 않는 것 — 비밀값 (2026-12-16 인증서 전환)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+*.crt
+*.key
